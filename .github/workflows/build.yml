@@ -1,0 +1,262 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.zip'
+      - 'icon.png'
+      - 'input/original.apk'
+      - 'scripts/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      APKTOOL_VERSION: '3.0.3'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Unzip project
+        run: |
+          if [ -f input/original.apk ]; then
+            echo "Project already unpacked"; exit 0
+          fi
+          shopt -s nullglob
+          zips=(*.zip)
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "::error::Upload exactly one project ZIP to the repository root"; exit 1
+          fi
+          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/project"
+          apk="$(find "$RUNNER_TEMP/project" -type f -path '*/input/original.apk' -print -quit)"
+          if [ -z "$apk" ]; then
+            echo "::error::input/original.apk was not found inside the ZIP"; exit 1
+          fi
+          root="${apk%/input/original.apk}"
+          cp -r "$root/input" "$root/scripts" .
+          if [ -f "$root/icon.png" ] && [ ! -f icon.png ]; then cp "$root/icon.png" .; fi
+
+      - name: Verify project files
+        run: |
+          for f in input/original.apk scripts/patch_manifest.py; do
+            test -s "$f" || { echo "::error::Missing file in repository: $f"; exit 1; }
+          done
+          unzip -tq input/original.apk || { echo "::error::input/original.apk is damaged or not a real APK"; exit 1; }
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download apktool
+        run: |
+          FILE="apktool_${APKTOOL_VERSION}.jar"
+          curl -fL --retry 3 -o apktool.jar "https://bitbucket.org/iBotPeaches/apktool/downloads/$FILE" \
+            || curl -fL --retry 3 -o apktool.jar "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/$FILE"
+          java -jar apktool.jar --version
+
+      - name: Decode APK
+        run: java -jar apktool.jar d -f input/original.apk -o decoded
+
+      - name: Add video app visibility queries
+        run: python3 scripts/patch_manifest.py decoded/AndroidManifest.xml
+
+      - name: Rename app
+        env:
+          APP_NAME: 'Odey tv'
+        run: |
+          python3 - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+
+          A = "{http://schemas.android.com/apk/res/android}"
+          ET.register_namespace("android", A[1:-1])
+          path = "decoded/AndroidManifest.xml"
+          tree = ET.parse(path)
+          app = tree.getroot().find("application")
+          app.set(A + "label", os.environ["APP_NAME"])
+
+          # A launcher entry can have its own label that overrides the app label
+          for item in app.findall("activity") + app.findall("activity-alias"):
+              names = [c.get(A + "name") for c in item.iter("category")]
+              if any(n in ("android.intent.category.LAUNCHER",
+                           "android.intent.category.LEANBACK_LAUNCHER") for n in names):
+                  item.set(A + "label", os.environ["APP_NAME"])
+
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          print("App name changed")
+
+          # Change the name in in-app texts and code, but not in packages or links
+          import pathlib
+          import re
+
+          def smali(text):
+              return "".join(c if ord(c) < 128 else "\\u%04x" % ord(c) for c in text)
+
+          name = os.environ["APP_NAME"]
+          old = "\u0627\u0644\u0623\u0633\u0637\u0648\u0631\u0629"  # old Arabic name
+          pairs = [(old + " TV", name), ("TV " + old, name), (old, name)]
+
+          total = 0
+          files = list(pathlib.Path("decoded/res").glob("values*/strings.xml"))
+          files += pathlib.Path("decoded").glob("smali*/**/*.smali")
+          for f in files:
+              text = f.read_text(encoding="utf-8")
+              new = text
+              for a, b in pairs:
+                  new = new.replace(a, b)
+                  new = re.sub(re.escape(smali(a)), lambda m: b, new, flags=re.I)
+              if new != text:
+                  f.write_text(new, encoding="utf-8")
+                  total += 1
+          print("Files updated with the new name:", total)
+          if total == 0:
+              print("::warning::Old name was not found in texts or code")
+          PY
+
+      - name: Purple theme and remove menu button
+        run: |
+          python3 - <<'PY'
+          import colorsys
+          import pathlib
+          import re
+
+          # Change red colors to purple, keeping brightness and transparency
+          def purple(m):
+              value = m.group(1)
+              alpha, rgb = value[:-6], value[-6:]
+              r, g, b = (int(rgb[i:i + 2], 16) / 255 for i in (0, 2, 4))
+              h, l, s = colorsys.rgb_to_hls(r, g, b)
+              if not ((h < 0.04 or h > 0.93) and s > 0.5 and 0.2 < l < 0.75):
+                  return m.group(0)
+              rgb = "".join("%02x" % round(c * 255) for c in colorsys.hls_to_rgb(0.766, l, s))
+              return "#" + alpha + rgb
+
+          color = re.compile(r"#([0-9a-fA-F]{8}|[0-9a-fA-F]{6})\b")
+          library = ("abc_", "mtrl_", "m3_", "design_", "material_", "exo_",
+                     "notification", "ic_gmail")
+          changed = 0
+          for f in pathlib.Path("decoded/res").rglob("*.xml"):
+              if f.name.startswith(library):
+                  continue
+              lines = f.read_text(encoding="utf-8").split("\n")
+              new = []
+              for line in lines:
+                  if "call_notification" not in line and not any('name="' + p in line for p in library):
+                      line = color.sub(purple, line)
+                  new.append(line)
+              if new != lines:
+                  f.write_text("\n".join(new), encoding="utf-8")
+                  changed += 1
+          print("Files recolored:", changed)
+
+          # The menu button appears only after the drawer toggle is synced
+          sync = re.compile(
+              r"(Landroidx/drawerlayout/widget/DrawerLayout;->[^\n]*\)V\n(?:[ \t]*(?:\.line \d+)?\n)*)"
+              r"[ \t]*invoke-virtual(?:/range)? \{[^}\n]*\}, [^\n]*->[^\n(]+\(\)V\n")
+          removed = 0
+          for f in pathlib.Path("decoded").glob("smali*/com/t4w/ostora516/MainActivity.smali"):
+              text = f.read_text(encoding="utf-8")
+              text, removed = sync.subn(r"\1", text, count=1)
+              f.write_text(text, encoding="utf-8")
+          print("Menu button removed:", removed)
+          if removed != 1:
+              print("::warning::Menu button was not removed")
+
+          # Stop the drawer from reacting to swipes, so the side menu never opens
+          blocked = 0
+          for f in pathlib.Path("decoded").glob("smali*/androidx/drawerlayout/widget/DrawerLayout.smali"):
+              text = f.read_text(encoding="utf-8")
+              for method in ("onInterceptTouchEvent", "onTouchEvent"):
+                  pattern = re.compile(
+                      r"(\.method [^\n]*\b" + method + r"\(Landroid/view/MotionEvent;\)Z\n).*?(\.end method)",
+                      re.S)
+                  body = "    .locals 1\n\n    const/4 v0, 0x0\n\n    return v0\n"
+                  text, n = pattern.subn(lambda m: m.group(1) + body + m.group(2), text)
+                  blocked += n
+              f.write_text(text, encoding="utf-8")
+          print("Swipe handlers disabled:", blocked)
+          if blocked != 2:
+              print("::warning::Side menu swipe was not disabled")
+          PY
+
+      - name: Change app icon
+        run: |
+          test -s icon.png || { echo "::error::Upload icon.png to the repository root"; exit 1; }
+          python3 - <<'PY'
+          import pathlib
+          import shutil
+          import xml.etree.ElementTree as ET
+
+          res = pathlib.Path("decoded/res")
+          for folder in ("mipmap-xxxhdpi", "mipmap-anydpi-v26", "drawable"):
+              (res / folder).mkdir(parents=True, exist_ok=True)
+
+          shutil.copy("icon.png", res / "mipmap-xxxhdpi/odey_icon.png")
+          (res / "drawable/odey_icon_bg.xml").write_text(
+              '<shape xmlns:android="http://schemas.android.com/apk/res/android">'
+              '<solid android:color="#ff3d0070"/></shape>', encoding="utf-8")
+          (res / "mipmap-anydpi-v26/odey_icon.xml").write_text(
+              '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">'
+              '<background android:drawable="@drawable/odey_icon_bg"/>'
+              '<foreground android:drawable="@drawable/odey_icon_fg"/></adaptive-icon>',
+              encoding="utf-8")
+          (res / "drawable-xxxhdpi").mkdir(exist_ok=True)
+          shutil.copy("icon.png", res / "drawable-xxxhdpi/odey_icon_fg.png")
+
+          A = "{http://schemas.android.com/apk/res/android}"
+          ET.register_namespace("android", A[1:-1])
+          path = "decoded/AndroidManifest.xml"
+          tree = ET.parse(path)
+          app = tree.getroot().find("application")
+          items = [app] + app.findall("activity") + app.findall("activity-alias")
+          for item in items:
+              for attr in ("icon", "roundIcon"):
+                  if item is app or item.get(A + attr) is not None:
+                      item.set(A + attr, "@mipmap/odey_icon")
+          tree.write(path, encoding="utf-8", xml_declaration=True)
+          print("App icon changed")
+          PY
+
+      - name: Rebuild APK
+        run: |
+          mkdir -p dist
+          java -jar apktool.jar b decoded -o dist/unsigned.apk
+
+      - name: Align and sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+              echo "::error::Add all four signing secrets, or none of them"; exit 1
+            fi
+            echo "$KEYSTORE_BASE64" | base64 -d > build-key.jks
+          else
+            export KEYSTORE_PASSWORD=android KEY_PASSWORD=android KEY_ALIAS=github-build
+            keytool -genkeypair -keystore build-key.jks -storepass android -keypass android \
+              -alias github-build -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=GitHub APK Builder"
+          fi
+
+          "$TOOLS/zipalign" -f -p 4 dist/unsigned.apk dist/aligned.apk
+          "$TOOLS/apksigner" sign --ks build-key.jks \
+            --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias "$KEY_ALIAS" \
+            --key-pass env:KEY_PASSWORD --out dist/rebuilt.apk dist/aligned.apk
+          "$TOOLS/apksigner" verify --verbose dist/rebuilt.apk
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rebuilt-apk
+          path: dist/rebuilt.apk
+          if-no-files-found: error
+          retention-days: 14
